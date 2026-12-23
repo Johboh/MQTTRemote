@@ -7,12 +7,58 @@
 #include <esp_err.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <list>
 #include <vector>
 
 #define RETRY_CONNECT_WAIT_MS 3000
 
 #define LAST_WILL_MSG "offline"
+
+// ESP-IDF default, when there is no size in menuconfig.
+#ifdef CONFIG_MQTT_TASK_STACK_SIZE
+#define DEFAULT_MQTT_TASK_SIZE CONFIG_MQTT_TASK_STACK_SIZE
+#else
+#define DEFAULT_MQTT_TASK_SIZE (6 * 1024)
+#endif
+
+namespace {
+
+/**
+ * A message or a connection change that waits for its callback to be called.
+ */
+struct PendingCallback {
+  MQTTRemote *mqtt_remote;
+  bool connection_change; // Else a message.
+  std::string topic;
+  std::string message;
+
+  size_t size() const { return sizeof(PendingCallback) + topic.length() + message.length(); }
+};
+
+/**
+ * The callbacks of all MQTTRemote objects run on one task. ESP-IDF holds the lock of the MQTT client while it handles
+ * an incoming message, and publishing needs that lock. If callbacks were called directly from there, two clients that
+ * publish to each other from their callbacks would wait for each other forever.
+ */
+struct CallbackQueue {
+  std::mutex mutex; // Guards all but the semaphore.
+  std::list<PendingCallback> pending;
+  size_t messages_size = 0;
+  TaskHandle_t task = nullptr;
+  uint32_t task_size = 0;
+  UBaseType_t task_priority = 0;
+  bool task_priority_raised = false;
+  SemaphoreHandle_t semaphore = nullptr; // Given when there is something in pending.
+};
+
+CallbackQueue &callbackQueue() {
+  static CallbackQueue queue;
+  return queue;
+}
+
+} // namespace
 
 static int subscribeTopic(esp_mqtt_client_handle_t client, const std::string &topic) {
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
@@ -106,7 +152,7 @@ void MQTTRemote::onMqttEvent(void *handler_args, esp_event_base_t base, int32_t 
     std::string topic = std::string(event->topic, event->topic_len);
     std::string msg = std::string(event->data, event->data_len);
     ESP_LOGV(MQTTRemoteLog::TAG, "Received message with topic %s and payload size %d", topic.c_str(), event->data_len);
-    _this->onMessage(topic, msg);
+    _this->queueMessage(std::move(topic), std::move(msg));
     break;
   }
 
@@ -131,7 +177,8 @@ void MQTTRemote::onMqttEvent(void *handler_args, esp_event_base_t base, int32_t 
 
 MQTTRemote::MQTTRemote(std::string client_id, std::string host, int port, std::string username, std::string password,
                        Configuration configuration)
-    : _client_id(client_id), _last_will_topic(_client_id + "/status") {
+    : _client_id(client_id), _last_will_topic(_client_id + "/status"),
+      _callback_task_size(configuration.task_size.value_or(DEFAULT_MQTT_TASK_SIZE)) {
 
   esp_mqtt_client_config_t mqtt_cfg = {};
 
@@ -238,17 +285,13 @@ void MQTTRemote::start(std::function<void(bool)> on_connection_change, unsigned 
     return;
   }
 
-  _connection_state_changed_event_group = xEventGroupCreate();
-
   _on_connection_change = on_connection_change;
-  if (_on_connection_change) {
-    xTaskCreate(&runTask, "MQTTRemote_main_task", task_size, this, task_priority, NULL);
-  }
 
-  startInternal();
+  startInternal(task_size, task_priority);
 }
 
-void MQTTRemote::start(EventGroupHandle_t connection_state_changed_event_group) {
+void MQTTRemote::start(EventGroupHandle_t connection_state_changed_event_group, unsigned long task_size,
+                       uint8_t task_priority) {
   if (_started) {
     ESP_LOGW(MQTTRemoteLog::TAG, "Already started, cannot start again.");
     return;
@@ -256,41 +299,153 @@ void MQTTRemote::start(EventGroupHandle_t connection_state_changed_event_group) 
 
   _connection_state_changed_event_group = connection_state_changed_event_group;
 
-  startInternal();
+  startInternal(task_size, task_priority);
 }
 
-void MQTTRemote::startInternal() {
+void MQTTRemote::startInternal(unsigned long task_size, uint8_t task_priority) {
+  _callback_task_size = std::max<uint32_t>(_callback_task_size, task_size);
+  _callback_task_priority = task_priority;
   if (_connection_state_changed_event_group != nullptr) {
     // Only clear our own bits, the event group might be shared with the user.
     xEventGroupClearBits(_connection_state_changed_event_group,
                          ConnectionState::Connected | ConnectionState::Disconnected);
   }
+
+  // A subscribe() call after this creates the task by itself, and any call before is seen here.
+  _started = true;
+  bool has_subscriptions;
+  {
+    std::lock_guard<std::mutex> lock(_subscriptions_mutex);
+    has_subscriptions = !_subscriptions.empty();
+  }
+  if (_on_connection_change || has_subscriptions) {
+    createCallbackTask();
+  }
+
   ESP_ERROR_CHECK(esp_mqtt_client_register_event(_mqtt_client, MQTT_EVENT_ANY, onMqttEvent, this));
   ESP_ERROR_CHECK(esp_mqtt_client_start(_mqtt_client));
-
-  _started = true;
 }
 
 void MQTTRemote::setConnectionState(ConnectionState state) {
-  if (_connection_state_changed_event_group == nullptr) {
-    return;
+  if (_connection_state_changed_event_group != nullptr) {
+    // Only touch our own bits, the event group might be shared with the user.
+    const EventBits_t other =
+        state == ConnectionState::Connected ? ConnectionState::Disconnected : ConnectionState::Connected;
+    xEventGroupClearBits(_connection_state_changed_event_group, other);
+    xEventGroupSetBits(_connection_state_changed_event_group, state);
   }
-  // Only touch our own bits, the event group might be shared with the user.
-  const EventBits_t other =
-      state == ConnectionState::Connected ? ConnectionState::Disconnected : ConnectionState::Connected;
-  xEventGroupClearBits(_connection_state_changed_event_group, other);
-  xEventGroupSetBits(_connection_state_changed_event_group, state);
+  if (_on_connection_change) {
+    queueConnectionChange();
+  }
 }
 
-void MQTTRemote::runTask(void *pvParams) {
-  MQTTRemote *_this = static_cast<MQTTRemote *>(pvParams);
+void MQTTRemote::createCallbackTask() {
+  auto &queue = callbackQueue();
+  std::lock_guard<std::mutex> lock(queue.mutex);
+  if (queue.task != nullptr) {
+    if (_callback_task_size > queue.task_size) {
+      ESP_LOGW(MQTTRemoteLog::TAG,
+               "The callback task is already created with %u bytes of stack, less than the %u bytes for %s. Start the "
+               "MQTTRemote with the largest task size first.",
+               static_cast<unsigned>(queue.task_size), static_cast<unsigned>(_callback_task_size), _client_id.c_str());
+      _callback_task_size = queue.task_size; // Warn once.
+    }
+    return;
+  }
+
+  if (queue.semaphore == nullptr) {
+    queue.semaphore = xSemaphoreCreateBinary();
+  }
+  if (queue.semaphore == nullptr || xTaskCreate(&runCallbackTask, "mqtt_callbacks", _callback_task_size, nullptr,
+                                                _callback_task_priority, &queue.task) != pdPASS) {
+    queue.task = nullptr;
+    ESP_LOGE(MQTTRemoteLog::TAG, "Not enough memory for the callback task. No callbacks will be called.");
+    return;
+  }
+  queue.task_size = _callback_task_size;
+  queue.task_priority = _callback_task_priority;
+}
+
+void MQTTRemote::queueMessage(std::string topic, std::string message) {
+  auto &queue = callbackQueue();
+  PendingCallback pending{this, false, std::move(topic), std::move(message)};
+  const auto size = pending.size();
+  bool queued = false;
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex);
+    // A message larger than the limit is still fine when it is alone. Never wait for space here: the callback that has
+    // to finish first might be waiting for this MQTT client.
+    if (queue.task != nullptr &&
+        (queue.messages_size == 0 || queue.messages_size + size <= MQTTRemoteDefaults::MAX_PENDING_MESSAGES_SIZE)) {
+      queue.pending.push_back(std::move(pending));
+      queue.messages_size += size;
+      queued = true;
+
+      // The callback task normally has a lower priority than this one. When messages come in faster than it handles
+      // them, let it go first until it has caught up, so none have to be dropped.
+      if (!queue.task_priority_raised && queue.messages_size > MQTTRemoteDefaults::MAX_PENDING_MESSAGES_SIZE / 2) {
+        queue.task_priority_raised = true;
+        vTaskPrioritySet(queue.task, std::max<UBaseType_t>(queue.task_priority, uxTaskPriorityGet(nullptr) + 1));
+      }
+    }
+  }
+  if (queued) {
+    xSemaphoreGive(queue.semaphore);
+  } else {
+    ESP_LOGW(MQTTRemoteLog::TAG,
+             "Dropping message on topic %s: no room for it among the messages waiting for their callback.",
+             pending.topic.c_str());
+  }
+}
+
+void MQTTRemote::queueConnectionChange() {
+  auto &queue = callbackQueue();
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex);
+    if (queue.task == nullptr) {
+      return;
+    }
+    // One is enough, as the state is read when the callback is called.
+    for (const auto &pending : queue.pending) {
+      if (pending.mqtt_remote == this && pending.connection_change) {
+        return;
+      }
+    }
+    queue.pending.push_front(PendingCallback{this, true, {}, {}});
+  }
+  xSemaphoreGive(queue.semaphore);
+}
+
+void MQTTRemote::runCallbackTask(void *pvParams) {
+  auto &queue = callbackQueue();
   while (1) {
-    xEventGroupWaitBits(_this->_connection_state_changed_event_group,
-                        MQTTRemote::ConnectionState::Connected | MQTTRemote::ConnectionState::Disconnected, pdTRUE,
-                        pdFALSE, portMAX_DELAY);
-    // Report the actual current state rather than which bit was set. If the state changed multiple times since we
-    // last woke up, this guarantees that the latest state is the one reported.
-    _this->_on_connection_change(_this->_connected);
+    std::list<PendingCallback> next; // Zero or one, moved here without copying it.
+    {
+      std::lock_guard<std::mutex> lock(queue.mutex);
+      if (!queue.pending.empty()) {
+        next.splice(next.begin(), queue.pending, queue.pending.begin());
+        if (!next.front().connection_change) {
+          queue.messages_size -= next.front().size();
+        }
+      } else if (queue.task_priority_raised) {
+        queue.task_priority_raised = false;
+        vTaskPrioritySet(nullptr, queue.task_priority);
+      }
+    }
+
+    if (next.empty()) {
+      xSemaphoreTake(queue.semaphore, portMAX_DELAY);
+      continue;
+    }
+
+    auto &pending = next.front();
+    if (pending.connection_change) {
+      // Report the actual current state. If the state changed multiple times since this was queued, this guarantees
+      // that the latest state is the one reported.
+      pending.mqtt_remote->_on_connection_change(pending.mqtt_remote->_connected);
+    } else {
+      pending.mqtt_remote->onMessage(pending.topic, pending.message);
+    }
   }
 }
 
@@ -325,6 +480,10 @@ bool MQTTRemote::subscribe(std::string topic, IMQTTRemote::SubscriptionCallback 
     }
     _subscriptions.emplace(topic, std::move(message_callback));
     connected = _connected;
+  }
+
+  if (_started) {
+    createCallbackTask();
   }
 
   if (!connected) {

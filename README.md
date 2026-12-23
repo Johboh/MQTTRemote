@@ -53,6 +53,15 @@ Newer version most probably work too, but they have not been verified.
 ### Dependencies
 - For Arduino ESP8266 only: https://github.com/256dpi/arduino-mqtt @^2.5.1
 
+## Callbacks
+All callbacks, both for messages and for connection changes, run on one task that is shared by all `MQTTRemote` objects. It is only created if there is a callback. (ESP-IDF stack only, for Arduino on ESP8266 and SAMD they run from `handle()`.)
+
+- Callbacks run one at a time, and can publish and subscribe on any `MQTTRemote` object.
+- A callback that blocks holds up all the others, so never wait for another callback in a callback.
+- The stack size is set with `start()`, 4096 bytes by default, but is never smaller than `MQTTRemote::Configuration::task_size`. Callbacks that do a lot, like creating JSON and logging, might need more. When using several `MQTTRemote` objects, use the same size for all of them.
+- The priority is 4 by default, below the ESP-IDF MQTT tasks (5). This saves memory when a callback publishes many messages with QoS 1 or 2, as they are kept in memory until the broker has acknowledged them.
+- Callbacks do not run on the ESP-IDF MQTT tasks. There is one of those for each `MQTTRemote` object, and `MQTTRemote::Configuration::task_size` sets their stack size.
+
 ## Websockets
 To use websockets, you need to build ESP-IDF with `MQTT_TRANSPORT_WEBSOCKET` (default enabled) and optionally `MQTT_TRANSPORT_WEBSOCKET_SECURE` set (default enabled).
 

@@ -21,13 +21,24 @@ const char TAG[] = "MQTTRemote";
 } // namespace MQTTRemoteLog
 
 namespace MQTTRemoteDefaults {
+// Stack size and priority of the task that runs the callbacks, see MQTTRemote::start().
+// The priority is below the one of the ESP-IDF MQTT tasks (5), so they can handle the acknowledgements from the broker
+// while a callback publishes many messages. Otherwise, all messages with QoS 1 or 2 stay in memory until it is done.
+// It is raised above them while many messages are waiting.
 const uint32_t CONNECTION_STATUS_STACK_SIZE = 4096;
-const uint32_t CONNECTION_STATUS_TASK_PRIORITY = 7;
+const uint32_t CONNECTION_STATUS_TASK_PRIORITY = 4;
+// Memory for messages that wait for their subscription callback, in bytes and for all MQTTRemote objects together. Only
+// used while there are messages waiting. When full, new messages are dropped (and a warning logged).
+const size_t MAX_PENDING_MESSAGES_SIZE = 8192;
 } // namespace MQTTRemoteDefaults
 
 /**
  * @brief MQTT wrapper for setting up MQTT connection (and will) and provide API for sending and subscribing to
  * messages.
+ *
+ * All callbacks, both for messages and for connection changes, run on one task that is shared by all MQTTRemote
+ * objects. They run one at a time, and can publish and subscribe on any MQTTRemote object. As they share a task, a
+ * callback that blocks holds up all the others, so a callback must not wait for another callback.
  */
 class MQTTRemote : public IMQTTRemote {
 public:
@@ -71,9 +82,12 @@ public:
     uint32_t tx_buffer_size = 1024;
 
     /**
-     * Task size to use for the ESP-IDF MQTT task. If you are handling large and/or many messages (queues), you might
-     * need to increase this.
+     * Task size to use for the ESP-IDF MQTT task, one for each MQTTRemote object. If you are using TLS, you might need
+     * to increase this.
      * Normally defaults to 6144 bytes, setting this to non std::opt will override setting from menuconfig.
+     *
+     * Callbacks do not run on this task. To give callbacks more stack, use the task size in start() instead. The task
+     * that runs the callbacks gets at least this size too, as subscription callbacks did run on this task before 6.1.0.
      */
     std::optional<uint32_t> task_size = 4096;
 
@@ -186,10 +200,12 @@ public:
    * @param on_connection_change optional callback on connection state change. Will be called when the client is
    * connected to server (every time, so expect calls on reconnection), and on disconnect. The parameter is the current
    * connection state: true when connected and false when disconnected. If the state changes multiple times in quick
-   * succession, the callback might only be called once with the latest state. This callback will run from a dedicated
-   * task. Task size and priority can be set.
-   * @param task_size the stack size for the task that will call the on_connection_change callback, if set.
-   * @param task_priority the priority for the task that will call the on_connection_change callback, if set.
+   * succession, the callback might only be called once with the latest state.
+   * @param task_size the stack size for the task that runs all callbacks, both this one and those for subscriptions. It
+   * will be at least Configuration::task_size. The task is shared by all MQTTRemote objects and created when the first
+   * one that has a callback is started, so its size and priority are used. Without any callback, there is no task.
+   * @param task_priority the priority for the task that runs all callbacks. Keep it below the priority of the ESP-IDF
+   * MQTT tasks (5 by default) if callbacks publish many messages with QoS 1 or 2, see MQTTRemoteDefaults.
    *
    * NOTE: Can only be called once WIFI has been setup! ESP-IDF will assert otherwise.
    */
@@ -204,10 +220,14 @@ public:
    * be set with ConnectionState::Connected when the client is connected to server (every time, so expect re-setting on
    * reconnection), and ConnectionState::Disconnected on disconnect. When one of the bits is set, the other one is
    * cleared. Only these two bits are modified by MQTTRemote, so the event group can be shared with other bits.
+   * @param task_size the stack size for the task that runs the subscription callbacks, see start() above.
+   * @param task_priority the priority for the task that runs the subscription callbacks, see start() above.
    *
    * NOTE: Can only be called once WIFI has been setup! ESP-IDF will assert otherwise.
    */
-  void start(EventGroupHandle_t connection_state_changed_event_group);
+  void start(EventGroupHandle_t connection_state_changed_event_group,
+             unsigned long task_size = MQTTRemoteDefaults::CONNECTION_STATUS_STACK_SIZE,
+             uint8_t task_priority = MQTTRemoteDefaults::CONNECTION_STATUS_TASK_PRIORITY);
 
   /**
    * @brief Publish a message.
@@ -234,7 +254,8 @@ public:
   /**
    * @brief Subscribe to a topic. The callback will be invoked on every new message.
    * There can only be one callback per topic. If trying to subscribe to an already subscribe topic, it will be ignored.
-   * Don't do heavy operations in the callback or delays as this will block the MQTT callback.
+   * Don't do heavy operations in the callback or delays as this will block all other callbacks, and messages that come
+   * in meanwhile use memory, up to MQTTRemoteDefaults::MAX_PENDING_MESSAGES_SIZE.
    *
    * Can be called before being connected. All subscriptions will be (re-)subscribed to once a connection is
    * (re-)established.
@@ -260,12 +281,28 @@ public:
   std::string &clientId() override { return _client_id; }
 
 private:
-  void startInternal();
+  void startInternal(unsigned long task_size, uint8_t task_priority);
 
   /**
-   * @brief Set the given ConnectionState bit in the event group (if any) and clear the other one.
+   * @brief Set the given ConnectionState bit in the event group (if any) and clear the other one, and have the
+   * connection change callback (if any) called.
    */
   void setConnectionState(ConnectionState state);
+
+  /**
+   * @brief Create the task that runs the callbacks of all MQTTRemote objects, if not already created.
+   */
+  void createCallbackTask();
+
+  /**
+   * @brief Have the callback for a message called from the callback task.
+   */
+  void queueMessage(std::string topic, std::string message);
+
+  /**
+   * @brief Have the connection change callback called from the callback task, before any waiting messages.
+   */
+  void queueConnectionChange();
 
   /**
    * @brief Dispatch an incoming (complete) message to the subscription callback, if any.
@@ -284,14 +321,16 @@ private:
    */
   static void onMqttEvent(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 
-  static void runTask(void *pvParams);
+  static void runCallbackTask(void *pvParams);
 
 private:
-  bool _started = false;
+  std::atomic<bool> _started = false;
   std::string _client_id;
   std::atomic<bool> _connected = false;
   std::string _last_will_topic;
   esp_mqtt_client_handle_t _mqtt_client = nullptr;
+  uint32_t _callback_task_size = 0;
+  uint8_t _callback_task_priority = 0;
   std::function<void(bool)> _on_connection_change;
   EventGroupHandle_t _connection_state_changed_event_group = nullptr;
   // Guards _subscriptions, as well as transitions of _connected so that a subscription is never lost or sent twice
