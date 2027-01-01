@@ -30,7 +30,7 @@ In your existing `idf_component.yml` or in a new `idf_component.yml` next to you
 ```
 dependencies:
   johboh/mqttremote:
-    version: ">=6.1.0"
+    version: ">=6.2.0"
 ```
 
 #### Arduino IDE:
