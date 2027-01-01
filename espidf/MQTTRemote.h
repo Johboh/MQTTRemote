@@ -260,8 +260,12 @@ public:
    * Can be called before being connected. All subscriptions will be (re-)subscribed to once a connection is
    * (re-)established.
    *
-   * @param message_callback a message callback with the topic and the message. The topic is repeated for convenience,
-   * but it will always be for the subscribed topic.
+   * The topic can have the MQTT wildcards + for one level and # for all levels from there, like "sensors/+/temperature"
+   * or "sensors/#". A message that matches several subscriptions goes to the callbacks of all of them, and some servers
+   * send it once for each of them.
+   *
+   * @param message_callback a message callback with the topic and the message. The topic is the one of
+   * the message, also for a subscription with wildcards.
    * @return true if a subscription was successful. Will return false if there is no active MQTT connection. In this
    * case, the subscription will be performed once connected. Will return false if this subscription is already
    * subscribed to.

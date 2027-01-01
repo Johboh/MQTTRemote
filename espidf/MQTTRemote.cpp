@@ -58,6 +58,40 @@ CallbackQueue &callbackQueue() {
   return queue;
 }
 
+/**
+ * If a topic matches a subscribed topic, which can have the wildcards + for one level and # for the rest.
+ */
+bool topicMatches(const std::string &subscribed, const std::string &topic) {
+  // Topics like $SYS/uptime are only for who asks for them.
+  if (!topic.empty() && topic[0] == '$' && !subscribed.empty() && (subscribed[0] == '+' || subscribed[0] == '#')) {
+    return false;
+  }
+
+  size_t subscribed_start = 0;
+  size_t topic_start = 0;
+  while (true) {
+    const auto subscribed_end = std::min(subscribed.find('/', subscribed_start), subscribed.length());
+    const auto topic_end = std::min(topic.find('/', topic_start), topic.length());
+    const auto level_length = subscribed_end - subscribed_start;
+    if (subscribed.compare(subscribed_start, level_length, "#") == 0) {
+      return true;
+    }
+    if (subscribed.compare(subscribed_start, level_length, "+") != 0 &&
+        subscribed.compare(subscribed_start, level_length, topic, topic_start, topic_end - topic_start) != 0) {
+      return false;
+    }
+    if (topic_end == topic.length()) {
+      // "a/#" is also for "a".
+      return subscribed_end == subscribed.length() || subscribed.compare(subscribed_end, std::string::npos, "/#") == 0;
+    }
+    if (subscribed_end == subscribed.length()) {
+      return false;
+    }
+    subscribed_start = subscribed_end + 1;
+    topic_start = topic_end + 1;
+  }
+}
+
 } // namespace
 
 static int subscribeTopic(esp_mqtt_client_handle_t client, const std::string &topic) {
@@ -503,20 +537,20 @@ bool MQTTRemote::unsubscribe(std::string topic) {
 }
 
 void MQTTRemote::onMessage(const std::string &topic, const std::string &message) {
-  // Copy the callback while holding the lock, then invoke it without the lock. This allows the callback to safely call
+  // Copy the callbacks while holding the lock, then invoke them without the lock. This allows a callback to safely call
   // subscribe()/unsubscribe() (even on its own topic) without deadlocking or destroying itself while running.
-  SubscriptionCallback callback;
+  std::vector<SubscriptionCallback> callbacks;
   {
     std::lock_guard<std::mutex> lock(_subscriptions_mutex);
-    if (auto subscription = _subscriptions.find(topic); subscription != _subscriptions.end()) {
-      callback = subscription->second;
+    for (const auto &[subscribed, callback] : _subscriptions) {
+      if (callback && topicMatches(subscribed, topic)) {
+        callbacks.push_back(callback);
+      }
     }
   }
 
-  if (callback) {
-    ESP_LOGV(MQTTRemoteLog::TAG, "callback found");
+  ESP_LOGV(MQTTRemoteLog::TAG, "%u callbacks found", static_cast<unsigned>(callbacks.size()));
+  for (const auto &callback : callbacks) {
     callback(topic, message);
-  } else {
-    ESP_LOGV(MQTTRemoteLog::TAG, "NO callback found");
   }
 }

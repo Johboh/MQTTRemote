@@ -42,8 +42,12 @@ public:
    * Don't do heavy operations in the callback or delays as this will block the MQTT callback.
    * If not connected, will subscribe to this topic once connected.
    *
-   * @param message_callback a message callback with the topic and the message. The topic is repeated for convenience,
-   * but it will always be for the subscribed topic.
+   * The topic can have the MQTT wildcards + for one level and # for all levels from there, like "sensors/+/temperature"
+   * or "sensors/#". A message that matches several subscriptions goes to the callbacks of all of them, and some servers
+   * send it once for each of them.
+   *
+   * @param message_callback a message callback with the topic and the message. The topic is the one of
+   * the message, also for a subscription with wildcards.
    */
   virtual bool subscribe(std::string topic, SubscriptionCallback message_callback) = 0;
 
